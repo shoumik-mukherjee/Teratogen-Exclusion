@@ -27,6 +27,9 @@ CORE_MODEL_DIR = "models"
 MODULE_MODEL_DIR = "models/modules"
 RESULTS_DIR = "results"
 
+# Fixed seed so the display geometry is reproducible between runs.
+STRUCTURE_SEED = 20240517
+
 ENDPOINT_META: list[dict[str, Any]] = [
     {
         "key": "NR-ER",
@@ -226,6 +229,99 @@ def _find_regulatory(explicit: str | None) -> Path | None:
         if candidate.exists():
             return candidate
     return None
+
+
+def _structure_payload(smiles: str) -> dict[str, Any]:
+    """Build display-only 3D coordinates for one SMILES string.
+
+    This is presentation geometry and nothing else. It never touches
+    ``fusion.score_frame``, is never fed to a model, and has no effect on any
+    prediction. When embedding fails the 2D depiction is returned instead;
+    coordinates are never fabricated.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem, rdDepictor
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    empty = {"ok": True, "valid": False, "atoms": [], "bonds": [], "fallback_svg": None}
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return empty
+
+    target = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = STRUCTURE_SEED
+    status = AllChem.EmbedMolecule(target, params)
+    if status != 0:
+        # One genuine retry: random starting coordinates help cage-like and
+        # highly constrained structures that ETKDG cannot seed.
+        retry = AllChem.ETKDGv3()
+        retry.randomSeed = STRUCTURE_SEED
+        retry.useRandomCoords = True
+        status = AllChem.EmbedMolecule(target, retry)
+
+    if status == 0 and target.GetNumConformers():
+        try:
+            AllChem.MMFFOptimizeMolecule(target)
+        except Exception:  # pragma: no cover - MMFF lacks params for some atoms
+            pass
+        try:
+            # Kekulised bond orders so aromatic rings read correctly on screen.
+            Chem.Kekulize(target, clearAromaticFlags=True)
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+        conf = target.GetConformer()
+        count = target.GetNumAtoms()
+        raw = [conf.GetAtomPosition(index) for index in range(count)]
+        cx = sum(point.x for point in raw) / count
+        cy = sum(point.y for point in raw) / count
+        cz = sum(point.z for point in raw) / count
+        atoms = [
+            {
+                "element": target.GetAtomWithIdx(index).GetSymbol(),
+                "x": round(raw[index].x - cx, 4),
+                "y": round(raw[index].y - cy, 4),
+                "z": round(raw[index].z - cz, 4),
+            }
+            for index in range(count)
+        ]
+        orders = {
+            Chem.BondType.SINGLE: 1,
+            Chem.BondType.DOUBLE: 2,
+            Chem.BondType.TRIPLE: 3,
+            Chem.BondType.AROMATIC: 1,
+        }
+        bonds = [
+            {
+                "a": bond.GetBeginAtomIdx(),
+                "b": bond.GetEndAtomIdx(),
+                "order": orders.get(bond.GetBondType(), 1),
+            }
+            for bond in target.GetBonds()
+        ]
+        return {
+            "ok": True,
+            "valid": True,
+            "atoms": atoms,
+            "bonds": bonds,
+            "fallback_svg": None,
+        }
+
+    # Embedding failed: fall back to a flat depiction rather than invent a
+    # geometry that was never computed.
+    flat = Chem.Mol(mol)
+    rdDepictor.Compute2DCoords(flat)
+    drawer = rdMolDraw2D.MolDraw2DSVG(560, 420)
+    rdMolDraw2D.PrepareAndDrawMolecule(drawer, flat)
+    drawer.FinishDrawing()
+    return {
+        "ok": True,
+        "valid": True,
+        "atoms": [],
+        "bonds": [],
+        "fallback_svg": drawer.GetDrawingText(),
+    }
 
 
 class DemoScorer:
@@ -584,7 +680,67 @@ details[open] summary::after{content:"-"}
 .bench-table th,.bench-table td{padding:8px 8px}
 .footer{margin-top:34px;padding-top:18px;border-top:1px solid rgba(20,35,43,.14);display:flex;justify-content:space-between;gap:20px;color:var(--muted);font-size:11px;line-height:1.6}
 .footer code{font-family:Consolas,monospace;color:var(--ink)}
+
+/* ---- section navigation ------------------------------------------------ */
+.tabbar{display:flex;gap:7px;flex-wrap:wrap;padding:16px 0 0}
+.tab{border:1px solid var(--line);background:#fffefb;color:var(--ink);border-radius:999px;padding:9px 16px;font:inherit;font-size:12.5px;cursor:pointer;transition:.15s}
+.tab:hover{border-color:var(--teal);color:var(--teal-dark);background:var(--teal-soft)}
+.tab[aria-selected="true"]{border-color:var(--teal);background:var(--teal);color:#fff}
+.section{display:none}
+.section.is-active{display:block;animation:sectionIn .22s ease-out both}
+@keyframes sectionIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+/* ---- hover: colour and depth only, never movement --------------------- */
+.panel,.evidence-card,.comp,.structure,.sdg-card{transition:border-color .15s,box-shadow .15s}
+.panel:hover,.evidence-card:hover,.comp:hover,.structure:hover,.sdg-card:hover{border-color:var(--teal);box-shadow:0 22px 56px rgba(28,42,45,.13)}
+tbody tr:not(.group-row){transition:background .15s}
+tbody tr:not(.group-row):hover{background:#fbf8f1}
+
+/* ---- screen + result layout ------------------------------------------- */
+.screen-wrap{max-width:560px}
+.section .input-panel{position:static}
+.result-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(290px,350px);gap:20px;align-items:start}
+
+/* ---- at-a-glance ------------------------------------------------------- */
+.glance{border:1px solid var(--line);background:#fbf8f1;border-radius:12px;padding:16px 18px;margin-bottom:20px}
+.glance .glance-kicker{font-size:11px;font-weight:700;letter-spacing:.15em;text-transform:uppercase;color:var(--teal);margin-bottom:8px}
+.glance p{margin:0;font-size:14px;line-height:1.6}
+.glance .glance-sub{margin-top:9px;font-size:12px;color:var(--muted);line-height:1.55}
+.glance-callout{margin-top:11px;padding:11px 13px;border-radius:10px;border:1px solid #e9d2c2;background:var(--coral-soft);color:#7a3a1e;font-size:11.5px;line-height:1.55}
+.glance-callout strong{color:#7a3a1e}
+
+/* ---- structure panel --------------------------------------------------- */
+.structure{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px;position:sticky;top:20px}
+.structure-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:12px}
+.structure-head h3{font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:0}
+.mol-stage{position:relative;height:296px;border:1px solid var(--line);border-radius:12px;background:#fffefb;overflow:hidden}
+.mol-stage canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+.mol-stage canvas.is-grabbing{cursor:grabbing}
+.mol-stage canvas.is-over-atom{cursor:pointer}
+.mol-fallback{position:absolute;inset:0;display:grid;place-items:center;padding:12px;background:#fffefb}
+.mol-fallback svg{max-width:100%;max-height:100%;height:auto}
+.mol-status{margin:10px 0 0;font-size:11px;color:var(--muted);line-height:1.45}
+.mol-note{margin:8px 0 0;font-size:10.5px;color:var(--muted);line-height:1.45}
+
+/* ---- why this exists (SDG 5) ------------------------------------------- */
+.sdg-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.sdg-badge{font-size:11.5px;font-weight:700;letter-spacing:.1em;color:var(--teal-dark);background:var(--teal-soft);border:1px solid rgba(13,118,110,.2);padding:7px 12px;border-radius:999px}
+.sdg-head h2{font-family:Georgia,serif;font-weight:400;font-size:26px;letter-spacing:-.02em;margin:0}
+.sdg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(282px,1fr));gap:16px}
+.sdg-card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:20px}
+.sdg-card h3{font-family:Georgia,serif;font-weight:400;font-size:19px;letter-spacing:-.01em;margin:0 0 9px}
+.sdg-card p{font-size:12.5px;line-height:1.65;color:var(--muted);margin:0 0 9px}
+.sdg-card p:last-child{margin-bottom:0}
+.sdg-explicit{margin-top:11px;padding:12px 14px;border-radius:10px;border:1px solid #e8d6ae;background:var(--amber-soft);color:#6f4710;font-size:11.5px;line-height:1.55}
+
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  .section.is-active{animation:none}
+}
+
 @media(max-width:980px){
+  .result-grid{grid-template-columns:1fr}
+  .structure{position:static}
   .page{padding:20px 20px 40px}
   .hero{grid-template-columns:1fr;padding:38px 0 28px;gap:24px}
   .hero-aside{border-left:0;border-top:1px solid var(--line);padding:16px 0 0}
@@ -618,6 +774,14 @@ details[open] summary::after{content:"-"}
     </div>
   </header>
 
+  <nav class="tabbar" role="tablist" aria-label="Sections">
+    <button class="tab" type="button" role="tab" id="tab-screen" aria-controls="panel-screen" aria-selected="true" tabindex="0">Screen</button>
+    <button class="tab" type="button" role="tab" id="tab-result" aria-controls="panel-result" aria-selected="false" tabindex="-1">Result</button>
+    <button class="tab" type="button" role="tab" id="tab-evidence" aria-controls="panel-evidence" aria-selected="false" tabindex="-1">Evidence</button>
+    <button class="tab" type="button" role="tab" id="tab-why" aria-controls="panel-why" aria-selected="false" tabindex="-1">Why this exists</button>
+  </nav>
+
+  <section class="section is-active" id="panel-screen" role="tabpanel" aria-labelledby="tab-screen">
   <section class="hero">
     <div>
       <p class="eyebrow">SMILES → measured-endpoint predictions → screening index</p>
@@ -630,7 +794,7 @@ details[open] summary::after{content:"-"}
     </div>
   </section>
 
-  <section class="workspace">
+  <div class="screen-wrap">
     <form class="panel input-panel" id="score-form">
       <div class="field">
         <label for="name">Chemical name <span style="text-transform:none;letter-spacing:0;font-weight:400">(optional)</span></label>
@@ -648,7 +812,11 @@ details[open] summary::after{content:"-"}
       <button class="run" id="score-btn" type="submit"><span>Run model</span><span>→</span></button>
       <p class="privacy"><strong>Offline.</strong> Nothing is uploaded. Predictions are generated by the local saved models and are for research demonstration only.</p>
     </form>
+  </div>
+  </section>
 
+  <section class="section" id="panel-result" role="tabpanel" aria-labelledby="tab-result">
+  <div class="result-grid">
     <section class="panel result-panel" id="result" aria-live="polite">
       <div class="empty">
         <span class="kicker">Ready</span>
@@ -657,8 +825,23 @@ details[open] summary::after{content:"-"}
         <div class="pipeline"><span>SMILES</span><b>→</b><span>RDKit</span><b>→</b><span>8 classifiers + 1 regressor</span><b>→</b><span>screening index</span></div>
       </div>
     </section>
+
+    <aside class="structure" id="structure-panel">
+      <div class="structure-head">
+        <h3>Structure</h3>
+        <button class="chip" type="button" id="h-toggle" aria-pressed="false">Show H</button>
+      </div>
+      <div class="mol-stage" id="mol-stage">
+        <canvas id="mol-canvas" aria-label="Three-dimensional ball-and-stick model of the scored structure"></canvas>
+        <div class="mol-fallback" id="mol-fallback" hidden></div>
+      </div>
+      <p class="mol-status" id="mol-status">Run a molecule to build its geometry.</p>
+      <p class="mol-note">Drag to rotate, scroll to zoom, hover an atom for its element. Geometry is an RDKit embedding for display only — it is not an input to any model and carries no prediction.</p>
+    </aside>
+  </div>
   </section>
 
+  <section class="section" id="panel-evidence" role="tabpanel" aria-labelledby="tab-evidence">
   <section class="evidence-section">
     <div class="evidence-card">
       <h2>Benchmark evidence, built in</h2>
@@ -678,6 +861,29 @@ details[open] summary::after{content:"-"}
         </table>
       </div>
     </details>
+  </section>
+  </section>
+
+  <section class="section" id="panel-why" role="tabpanel" aria-labelledby="tab-why">
+    <div class="sdg-head">
+      <span class="sdg-badge">SDG 5 · Gender Equality</span>
+      <h2>The data gap this screen is built around</h2>
+    </div>
+    <div class="sdg-grid">
+      <div class="sdg-card">
+        <h3>The burden is not evenly shared</h3>
+        <p>Endocrine-disrupting and developmental toxicants carry a disproportionate burden for women. Exposure concentrates in occupational settings such as <strong>textiles, cosmetics and agriculture</strong>, and pregnancy and lactation add routes of exposure and windows of susceptibility that other groups do not have.</p>
+      </div>
+      <div class="sdg-card">
+        <h3>The gap itself is the problem</h3>
+        <p><strong>No validated sex-specific or pregnancy-outcome toxicity dataset was available to train on.</strong> That absence is not a footnote to the SDG 5 problem — it is the problem. Women's health outcomes are systematically under-tested, so the data needed to model them does not exist to be modelled.</p>
+      </div>
+      <div class="sdg-card">
+        <h3>What this tool contributes</h3>
+        <p>It prioritises <strong>which chemicals justify that expensive female-specific testing</strong>, using endpoints that were actually measured.</p>
+        <div class="sdg-explicit">To be explicit: this tool <strong>does not estimate female-specific risk</strong>. It produces no sex-specific, pregnancy-specific or lactation-specific output of any kind. It only ranks candidates for testing that has not yet been done.</div>
+      </div>
+    </div>
   </section>
 
   <footer class="footer">
@@ -710,6 +916,49 @@ const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
 }[char]));
 const bandClass = (band) => ['low', 'moderate', 'high'].includes(band) ? 'band-' + band : 'band-unknown';
 const bandColor = (band) => band === 'high' ? '#bc5424' : band === 'moderate' ? '#a96d16' : band === 'low' ? '#0d766e' : '#8a8375';
+const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* Thalidomide as RDKit standardises it; used only to decide whether the
+   documented failure-case callout is shown. */
+const THALIDOMIDE_STD = 'O=C1CCC(N2C(=O)c3ccccc3C2=O)C(=O)N1';
+const isThalidomide = (data) => {
+  const std = (data.input && data.input.standardized) || '';
+  const name = (data.input && data.input.name) || '';
+  return std === THALIDOMIDE_STD || /thalidomide/i.test(name);
+};
+
+function glanceBlock(data) {
+  const score = data.score;
+  const band = score.band;
+  const driver = esc(String(score.driver || 'unavailable').replaceAll('_', ' '));
+  let verdict;
+  if (band === 'high' || band === 'moderate') {
+    verdict = `<strong>Flagged for further testing${band === 'moderate' ? ', at lower priority' : ''}.</strong>
+      This structure sits in the <strong>${esc(band)}</strong> band of this screen's prioritisation ordering,
+      with <strong>${driver}</strong> as the largest contributing component.`;
+  } else if (band === 'low') {
+    verdict = `<strong>Not prioritised by this screen.</strong>
+      The measured endpoints behind this index did not rank the structure for follow-up,
+      with <strong>${driver}</strong> as its largest component.`;
+  } else {
+    verdict = `<strong>No band assigned.</strong> The index could not be formed from the available components.`;
+  }
+  const sub = band === 'low'
+    ? 'A low index is not evidence of safety. It means this particular set of assays did not flag it, and these assays do not cover every mechanism.'
+    : 'This is an ordering decision about what deserves testing next. It is not a statement that harm occurs, and not a statement about any dose.';
+  const callout = isThalidomide(data)
+    ? `<div class="glance-callout"><strong>Deliberate, visible failure case.</strong>
+        Thalidomide is a known human teratogen and this screen still places it in the low band. The developmental
+        component is a zebrafish 144 hpf assay proxy, and that proxy cannot represent all human developmental
+        mechanisms — including the one that makes thalidomide harmful in humans. This is shown, not hidden.</div>`
+    : '';
+  return `<div class="glance">
+    <div class="glance-kicker">At a glance</div>
+    <p>${verdict}</p>
+    <p class="glance-sub">${sub} Components available: ${score.available_components}/${score.total_components}.</p>
+    ${callout}
+  </div>`;
+}
 
 function renderExamples() {
   examplesEl.innerHTML = '';
@@ -722,9 +971,9 @@ function renderExamples() {
       smilesEl.value = example.smiles;
       nameEl.value = example.name;
       activeExample = example.name;
-      document.querySelectorAll('.chip').forEach((chip) => chip.classList.remove('active'));
+      examplesEl.querySelectorAll('.chip').forEach((chip) => chip.classList.remove('active'));
       button.classList.add('active');
-      runScore();
+      runScore({navigate: true});
     });
     examplesEl.appendChild(button);
   });
@@ -812,6 +1061,7 @@ function renderResult(data) {
   const validity = `<span class="meta">${score.available_components}/${score.total_components} components available</span>`;
 
   result.innerHTML = `
+    ${glanceBlock(data)}
     <div class="result-head">
       <div>
         <div class="result-kicker">Composite screening index</div>
@@ -846,16 +1096,394 @@ function renderResult(data) {
   `;
 }
 
-async function runScore() {
+/* ---------------------------------------------------------------- molecule
+   Hand-written canvas 2D ball-and-stick: perspective projection, painter's
+   algorithm, per-atom radial-gradient shading, depth lightening toward the
+   paper background. Hovering an atom labels that atom's element only; there
+   is no atom-level attribution anywhere in this pipeline and the viewer does
+   not imply one. */
+const molCanvas = document.getElementById('mol-canvas');
+const molFallback = document.getElementById('mol-fallback');
+const molStatus = document.getElementById('mol-status');
+const hToggle = document.getElementById('h-toggle');
+const molCtx = molCanvas ? molCanvas.getContext('2d') : null;
+
+const CPK = {
+  H: '#cfc9bb', C: '#46525e', N: '#2f55c8', O: '#cf3a2f', S: '#b99a10',
+  P: '#d07b1f', F: '#2f9e78', Cl: '#3f9e3f', Br: '#8a4320', I: '#7a37a8',
+  B: '#c98f8f', Si: '#a98762', Se: '#c4830f', Na: '#6d62c9', K: '#5b43ad',
+  Ca: '#37ab37', Fe: '#c2651b', Zn: '#6f8192', Mg: '#28a828'
+};
+const RADII = {
+  H: 0.23, C: 0.33, N: 0.31, O: 0.30, S: 0.40, P: 0.40, F: 0.27,
+  Cl: 0.38, Br: 0.42, I: 0.47, B: 0.33, Si: 0.40, Se: 0.42
+};
+const PAPER = '#fffefb';
+const atomColor = (el) => CPK[el] || '#8a6fb0';
+const atomRadius = (el) => RADII[el] || 0.34;
+
+function hexToRgb(hex) {
+  let h = hex.replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+function mix(a, b, t) {
+  const x = hexToRgb(a), y = hexToRgb(b);
+  const c = x.map((v, i) => Math.round(v + (y[i] - v) * Math.max(0, Math.min(1, t))));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+
+const mol = {
+  atoms: [], bonds: [], yaw: 0.6, pitch: 0.22, zoom: 1, fit: 60,
+  showH: false, hover: -1, pts: [], raf: null, dragging: false,
+  lastX: 0, lastY: 0, lastInput: 0, w: 0, h: 0, dpr: 1
+};
+
+function molResize() {
+  if (!molCanvas) return;
+  const rect = molCanvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  mol.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  mol.w = rect.width;
+  mol.h = rect.height;
+  molCanvas.width = Math.round(rect.width * mol.dpr);
+  molCanvas.height = Math.round(rect.height * mol.dpr);
+  molFit();
+  molDraw();
+}
+
+function molFit() {
+  if (!mol.atoms.length || !mol.w) { mol.fit = 60; return; }
+  let span = 0.0001;
+  mol.atoms.forEach((a) => {
+    const d = Math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) + atomRadius(a.element);
+    if (d > span) span = d;
+  });
+  mol.fit = (Math.min(mol.w, mol.h) * 0.44) / span;
+}
+
+function molProject() {
+  const cy = Math.cos(mol.yaw), sy = Math.sin(mol.yaw);
+  const cp = Math.cos(mol.pitch), sp = Math.sin(mol.pitch);
+  const unit = mol.fit * mol.zoom;
+  const FOCAL = 11, CAMERA = 9;
+  return mol.atoms.map((a) => {
+    const x1 = a.x * cy + a.z * sy;
+    const z1 = -a.x * sy + a.z * cy;
+    const y2 = a.y * cp - z1 * sp;
+    const z2 = a.y * sp + z1 * cp;
+    const depth = Math.max(0.6, z2 + CAMERA);
+    const s = FOCAL / depth;
+    return {
+      sx: mol.w / 2 + x1 * s * unit,
+      sy: mol.h / 2 - y2 * s * unit,
+      z: z2, scale: s,
+      r: atomRadius(a.element) * s * unit,
+      element: a.element,
+      hidden: !mol.showH && a.element === 'H'
+    };
+  });
+}
+
+function molDraw() {
+  if (!molCtx || !mol.w) return;
+  molCtx.setTransform(mol.dpr, 0, 0, mol.dpr, 0, 0);
+  molCtx.clearRect(0, 0, mol.w, mol.h);
+  if (!mol.atoms.length) return;
+
+  const pts = molProject();
+  mol.pts = pts;
+  const visible = pts.filter((p) => !p.hidden);
+  let zmin = Infinity, zmax = -Infinity;
+  visible.forEach((p) => { if (p.z < zmin) zmin = p.z; if (p.z > zmax) zmax = p.z; });
+  const zrange = (zmax - zmin) || 1;
+  /* distant atoms sit closer to the paper colour than near ones */
+  const fade = (z) => 0.52 * ((z - zmin) / zrange);
+
+  const items = [];
+  mol.bonds.forEach((b) => {
+    const pa = pts[b.a], pb = pts[b.b];
+    if (!pa || !pb || pa.hidden || pb.hidden) return;
+    items.push({ z: (pa.z + pb.z) / 2, kind: 'bond', b, pa, pb });
+  });
+  pts.forEach((p, i) => { if (!p.hidden) items.push({ z: p.z, kind: 'atom', p, i }); });
+  items.sort((m, n) => n.z - m.z);
+
+  items.forEach((item) => {
+    if (item.kind === 'bond') {
+      const { pa, pb, b } = item;
+      const dx = pb.sx - pa.sx, dy = pb.sy - pa.sy;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      const nx = -dy / len, ny = dx / len;
+      const width = Math.max(1.5, 0.1 * mol.fit * mol.zoom * ((pa.scale + pb.scale) / 2));
+      const mx = (pa.sx + pb.sx) / 2, my = (pa.sy + pb.sy) / 2;
+      const offsets = b.order === 1 ? [0] : b.order === 2
+        ? [-width * 0.6, width * 0.6] : [-width, 0, width];
+      molCtx.lineCap = 'round';
+      molCtx.lineWidth = b.order === 1 ? width : width * 0.5;
+      offsets.forEach((off) => {
+        const ox = nx * off, oy = ny * off;
+        molCtx.strokeStyle = mix(mix(atomColor(pa.element), '#000000', 0.12), PAPER, fade(pa.z));
+        molCtx.beginPath();
+        molCtx.moveTo(pa.sx + ox, pa.sy + oy);
+        molCtx.lineTo(mx + ox, my + oy);
+        molCtx.stroke();
+        molCtx.strokeStyle = mix(mix(atomColor(pb.element), '#000000', 0.12), PAPER, fade(pb.z));
+        molCtx.beginPath();
+        molCtx.moveTo(mx + ox, my + oy);
+        molCtx.lineTo(pb.sx + ox, pb.sy + oy);
+        molCtx.stroke();
+      });
+    } else {
+      const p = item.p;
+      const r = Math.max(1.2, p.r);
+      let base = mix(atomColor(p.element), PAPER, fade(p.z));
+      if (item.i === mol.hover) base = mix(base, '#ffffff', 0.22);
+      const grad = molCtx.createRadialGradient(
+        p.sx - r * 0.34, p.sy - r * 0.4, r * 0.08, p.sx, p.sy, r * 1.05
+      );
+      grad.addColorStop(0, mix(base, '#ffffff', 0.5));
+      grad.addColorStop(0.45, base);
+      grad.addColorStop(1, mix(base, '#000000', 0.3));
+      molCtx.beginPath();
+      molCtx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
+      molCtx.fillStyle = grad;
+      molCtx.fill();
+      molCtx.lineWidth = Math.max(0.5, r * 0.06);
+      molCtx.strokeStyle = 'rgba(20,35,43,.28)';
+      molCtx.stroke();
+    }
+  });
+
+  if (mol.hover >= 0 && pts[mol.hover] && !pts[mol.hover].hidden) {
+    const p = pts[mol.hover];
+    const label = p.element;
+    molCtx.font = '11px "Segoe UI",system-ui,sans-serif';
+    const tw = molCtx.measureText(label).width;
+    const bw = tw + 14, bh = 20;
+    let bx = p.sx + p.r + 7, by = p.sy - bh / 2;
+    if (bx + bw > mol.w - 2) bx = p.sx - p.r - 7 - bw;
+    if (by < 2) by = 2;
+    if (by + bh > mol.h - 2) by = mol.h - 2 - bh;
+    molCtx.beginPath();
+    if (molCtx.roundRect) { molCtx.roundRect(bx, by, bw, bh, 6); } else { molCtx.rect(bx, by, bw, bh); }
+    molCtx.fillStyle = '#fffdf8';
+    molCtx.fill();
+    molCtx.lineWidth = 1;
+    molCtx.strokeStyle = '#ded6c5';
+    molCtx.stroke();
+    molCtx.fillStyle = '#14232b';
+    molCtx.textBaseline = 'middle';
+    molCtx.fillText(label, bx + 7, by + bh / 2);
+  }
+}
+
+function molTick() {
+  if (!mol.atoms.length) { mol.raf = null; return; }
+  if (!mol.dragging && Date.now() - mol.lastInput > 2200) mol.yaw += 0.0042;
+  molDraw();
+  mol.raf = window.requestAnimationFrame(molTick);
+}
+function molStart() {
+  if (reduceMotion) { molDraw(); return; }
+  if (mol.raf === null && !document.hidden) mol.raf = window.requestAnimationFrame(molTick);
+}
+function molStop() {
+  if (mol.raf !== null) { window.cancelAnimationFrame(mol.raf); mol.raf = null; }
+}
+
+function molHitTest(ev) {
+  const rect = molCanvas.getBoundingClientRect();
+  const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  let best = -1, bestZ = Infinity;
+  mol.pts.forEach((p, i) => {
+    if (p.hidden) return;
+    const d = Math.hypot(x - p.sx, y - p.sy);
+    if (d <= Math.max(3, p.r) && p.z < bestZ) { best = i; bestZ = p.z; }
+  });
+  return best;
+}
+
+function molSet(data) {
+  mol.atoms = (data.atoms || []).map((a) => ({
+    element: String(a.element || 'C'), x: +a.x || 0, y: +a.y || 0, z: +a.z || 0
+  }));
+  mol.bonds = (data.bonds || []).map((b) => ({
+    a: b.a | 0, b: b.b | 0, order: Math.max(1, Math.min(3, (b.order | 0) || 1))
+  }));
+  mol.yaw = 0.6; mol.pitch = 0.22; mol.zoom = 1; mol.hover = -1;
+  molResize();
+  molStart();
+}
+
+function molClear(message) {
+  molStop();
+  mol.atoms = []; mol.bonds = []; mol.pts = []; mol.hover = -1;
+  molFallback.hidden = true;
+  molFallback.innerHTML = '';
+  molDraw();
+  if (molStatus) molStatus.textContent = message || '';
+}
+
+/* RDKit writes this SVG locally from the submitted SMILES, but it is still
+   markup entering the page: take a plain <svg> only and drop anything
+   scriptable. */
+function safeSvg(raw) {
+  if (typeof raw !== 'string') return null;
+  const start = raw.indexOf('<svg');
+  if (start < 0) return null;
+  let text = raw.slice(start);
+  if (/<script|<foreignObject|javascript:/i.test(text)) return null;
+  return text.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+}
+
+async function loadStructure(smiles) {
+  if (!molCanvas) return;
+  molClear('Building geometry…');
+  try {
+    const response = await fetch('/api/structure', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({smiles}),
+    });
+    const data = await response.json();
+    if (!data || !data.ok || !data.valid) { molClear('No structure to display.'); return; }
+    if (data.atoms && data.atoms.length) {
+      molFallback.hidden = true;
+      molFallback.innerHTML = '';
+      molSet(data);
+      const heavy = data.atoms.filter((a) => a.element !== 'H').length;
+      molStatus.textContent = `${data.atoms.length} atoms · ${heavy} heavy · ${data.bonds.length} bonds`;
+    } else {
+      const svg = safeSvg(data.fallback_svg);
+      molClear('');
+      if (svg) {
+        molFallback.innerHTML = svg;
+        molFallback.hidden = false;
+        molStatus.textContent = '3D embedding failed for this structure — showing the 2D depiction instead.';
+      } else {
+        molStatus.textContent = 'Structure could not be rendered.';
+      }
+    }
+    syncHToggle();
+  } catch (error) {
+    molClear('Structure service unavailable.');
+  }
+}
+
+function syncHToggle() {
+  if (!hToggle) return;
+  const has = mol.atoms.some((a) => a.element === 'H');
+  hToggle.disabled = !has;
+  hToggle.setAttribute('aria-pressed', mol.showH ? 'true' : 'false');
+  hToggle.classList.toggle('active', mol.showH);
+  hToggle.textContent = mol.showH ? 'Hide H' : 'Show H';
+}
+
+if (molCanvas) {
+  molCanvas.addEventListener('pointerdown', (ev) => {
+    if (!mol.atoms.length) return;
+    mol.dragging = true;
+    mol.lastX = ev.clientX; mol.lastY = ev.clientY; mol.lastInput = Date.now();
+    molCanvas.classList.add('is-grabbing');
+    if (molCanvas.setPointerCapture) { try { molCanvas.setPointerCapture(ev.pointerId); } catch (e) {} }
+    ev.preventDefault();
+  });
+  molCanvas.addEventListener('pointermove', (ev) => {
+    if (!mol.atoms.length) return;
+    if (mol.dragging) {
+      mol.yaw += (ev.clientX - mol.lastX) * 0.009;
+      mol.pitch += (ev.clientY - mol.lastY) * 0.009;
+      const limit = Math.PI / 2 - 0.02;
+      mol.pitch = Math.max(-limit, Math.min(limit, mol.pitch));
+      mol.lastX = ev.clientX; mol.lastY = ev.clientY; mol.lastInput = Date.now();
+      if (reduceMotion) molDraw();
+      return;
+    }
+    const hit = molHitTest(ev);
+    molCanvas.classList.toggle('is-over-atom', hit >= 0);
+    if (hit !== mol.hover) { mol.hover = hit; molDraw(); }
+  });
+  molCanvas.addEventListener('pointerleave', () => {
+    if (mol.hover !== -1) { mol.hover = -1; molDraw(); }
+    molCanvas.classList.remove('is-over-atom');
+  });
+  window.addEventListener('pointerup', () => {
+    mol.dragging = false;
+    mol.lastInput = Date.now();
+    molCanvas.classList.remove('is-grabbing');
+  });
+  molCanvas.addEventListener('wheel', (ev) => {
+    if (!mol.atoms.length) return;
+    ev.preventDefault();
+    mol.zoom = Math.max(0.4, Math.min(4, mol.zoom * (ev.deltaY > 0 ? 0.9 : 1.1)));
+    mol.lastInput = Date.now();
+    if (reduceMotion) molDraw();
+  }, {passive: false});
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) molStop(); else if (mol.atoms.length) molStart();
+  });
+  if (window.ResizeObserver) { new ResizeObserver(() => molResize()).observe(molCanvas); }
+  else { window.addEventListener('resize', molResize); }
+  if (hToggle) {
+    hToggle.addEventListener('click', () => {
+      mol.showH = !mol.showH;
+      mol.hover = -1;
+      syncHToggle();
+      molDraw();
+    });
+  }
+  syncHToggle();
+}
+
+/* ---------------------------------------------------------------- sections */
+const SECTIONS = ['screen', 'result', 'evidence', 'why'];
+function setSection(name) {
+  if (!SECTIONS.includes(name)) return;
+  SECTIONS.forEach((key) => {
+    const panel = document.getElementById('panel-' + key);
+    const tab = document.getElementById('tab-' + key);
+    const on = key === name;
+    if (panel) panel.classList.toggle('is-active', on);
+    if (tab) {
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      tab.tabIndex = on ? 0 : -1;
+    }
+  });
+  if (name === 'result' && mol.atoms.length) { molResize(); molStart(); } else { molStop(); }
+}
+
+SECTIONS.forEach((key, index) => {
+  const tab = document.getElementById('tab-' + key);
+  if (!tab) return;
+  tab.addEventListener('click', () => setSection(key));
+  tab.addEventListener('keydown', (event) => {
+    let next = null;
+    if (event.key === 'ArrowRight') next = (index + 1) % SECTIONS.length;
+    else if (event.key === 'ArrowLeft') next = (index - 1 + SECTIONS.length) % SECTIONS.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = SECTIONS.length - 1;
+    if (next === null) return;
+    event.preventDefault();
+    setSection(SECTIONS[next]);
+    const target = document.getElementById('tab-' + SECTIONS[next]);
+    if (target) target.focus();
+  });
+});
+
+async function runScore(options) {
+  const navigate = !!(options && options.navigate);
   const smiles = smilesEl.value.trim();
+  if (navigate) setSection('result');
   if (!smiles) {
     result.innerHTML = `<div class="error-box"><strong>Enter a SMILES string.</strong>Pick an example on the left, or paste a structure such as <code>CC(=O)Oc1ccccc1C(=O)O</code>.</div>`;
-    smilesEl.focus();
+    if (!navigate) smilesEl.focus();
     return;
   }
   btn.disabled = true;
   btn.firstElementChild.textContent = 'Scoring…';
   result.classList.add('loading');
+  loadStructure(smiles);
   try {
     const response = await fetch('/api/predict', {
       method: 'POST',
@@ -904,7 +1532,7 @@ async function boot() {
       smilesEl.value = preferred.smiles;
       nameEl.value = preferred.name;
       activeExample = preferred.name;
-      const chip = [...document.querySelectorAll('.chip')].find((item) => item.textContent === preferred.name.replaceAll('_', ' '));
+      const chip = [...examplesEl.querySelectorAll('.chip')].find((item) => item.textContent === preferred.name.replaceAll('_', ' '));
       if (chip) chip.classList.add('active');
       runScore();
     }
@@ -913,9 +1541,9 @@ async function boot() {
   }
 }
 
-form.addEventListener('submit', (event) => { event.preventDefault(); runScore(); });
+form.addEventListener('submit', (event) => { event.preventDefault(); runScore({navigate: true}); });
 document.addEventListener('keydown', (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') runScore();
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') runScore({navigate: true});
 });
 boot();
 </script>
@@ -972,7 +1600,8 @@ def make_handler(scorer: DemoScorer):
             self._json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-            if self._path() != "/api/predict":
+            route = self._path()
+            if route not in {"/api/predict", "/api/structure"}:
                 self._json(404, {"ok": False, "error": "Not found"})
                 return
             length = int(self.headers.get("Content-Length", "0"))
@@ -989,6 +1618,26 @@ def make_handler(scorer: DemoScorer):
             if not smiles:
                 self._json(400, {"ok": False, "error": "SMILES is required"})
                 return
+
+            if route == "/api/structure":
+                # Display geometry only. Deliberately separate from scoring:
+                # it cannot reach fusion.score_frame and cannot alter a result.
+                try:
+                    self._json(200, _structure_payload(smiles))
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._json(
+                        200,
+                        {
+                            "ok": False,
+                            "valid": False,
+                            "atoms": [],
+                            "bonds": [],
+                            "fallback_svg": None,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                    )
+                return
+
             try:
                 scored = scorer.score(name, smiles)
             except Exception as exc:  # pragma: no cover - defensive for live demo
